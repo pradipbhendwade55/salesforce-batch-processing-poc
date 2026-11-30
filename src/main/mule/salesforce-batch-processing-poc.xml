@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:file="http://www.mulesoft.org/schema/mule/file"
+      xmlns:salesforce="http://www.mulesoft.org/schema/mule/salesforce"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+                          http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+                          http://www.mulesoft.org/schema/mule/file http://www.mulesoft.org/schema/mule/file/current/mule-file.xsd
+                          http://www.mulesoft.org/schema/mule/salesforce http://www.mulesoft.org/schema/mule/salesforce/current/mule-salesforce.xsd">
+
+    <!-- Main Batch Processing Flow -->
+    <flow name="salesforce-batch-processing-flow" doc:id="batch-main-flow">
+        <scheduler doc:name="Batch Scheduler" doc:id="batch-scheduler">
+            <scheduling-strategy>
+                <fixed-frequency frequency="${batch.schedule.frequency}" startDelay="${batch.schedule.startDelay}"/>
+            </scheduling-strategy>
+        </scheduler>
+        
+        <logger level="INFO" doc:name="Start Batch Processing" doc:id="start-batch-log" 
+                message="Starting Salesforce batch processing for CSV contacts"/>
+        
+        <flow-ref doc:name="Read and Transform CSV" doc:id="read-transform-ref" name="read-transform-csv-flow"/>
+        <flow-ref doc:name="Salesforce Bulk Upsert" doc:id="bulk-upsert-ref" name="salesforce-bulk-upsert-flow"/>
+        <flow-ref doc:name="Process Results" doc:id="process-results-ref" name="process-bulk-results-flow"/>
+        <flow-ref doc:name="Upload to Google Drive" doc:id="google-drive-ref" name="upload-to-google-drive-flow"/>
+        
+        <logger level="INFO" doc:name="Batch Processing Complete" doc:id="complete-batch-log" 
+                message="Batch processing completed successfully"/>
+                
+        <error-handler>
+            <on-error-propagate enableNotifications="true" logException="true" doc:name="On Error Propagate" doc:id="batch-error-handler">
+                <logger level="ERROR" doc:name="Error Logger" doc:id="error-logger" 
+                        message="Error in batch processing: #[error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+    <!-- Sub-flow: Read and Transform CSV -->
+    <sub-flow name="read-transform-csv-flow" doc:id="read-transform-csv-subflow">
+        <file:read doc:name="Read CSV File" doc:id="read-csv" 
+                   config-ref="File_Config" 
+                   path="${csv.input.path}"/>
+                   
+        <logger level="INFO" doc:name="CSV Read Success" doc:id="csv-read-log" 
+                message="Successfully read CSV file with #[sizeOf(payload)] bytes"/>
+                
+        <ee:transform doc:name="Parse CSV to Contact Objects" doc:id="csv-to-contact-transform">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+import * from dw::io::csv::Reader
+---
+read(payload, "application/csv", {"header": true}) map (record, index) -> {
+    FirstName: record.FirstName,
+    LastName: record.LastName,
+    Email: record.Email,
+    Phone: record.Phone,
+    Department: record.Department
+}]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="totalRecords"><![CDATA[%dw 2.0
+output application/java
+import * from dw::io::csv::Reader
+---
+sizeOf(read(payload, "application/csv", {"header": true}))]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        
+        <logger level="INFO" doc:name="Transformation Complete" doc:id="transform-complete-log" 
+                message="Transformed #[vars.totalRecords] CSV records to Contact objects"/>
+    </sub-flow>
+
+    <!-- Sub-flow: Salesforce Bulk Upsert -->
+    <sub-flow name="salesforce-bulk-upsert-flow" doc:id="salesforce-bulk-upsert-subflow">
+        <logger level="INFO" doc:name="Starting Bulk Operation" doc:id="bulk-start-log" 
+                message="Starting Salesforce Bulk upsert operation"/>
+                
+        <salesforce:create-job doc:name="Create Bulk Job" doc:id="create-bulk-job" 
+                              config-ref="Salesforce_Config" 
+                              operation="upsert" 
+                              type="Contact"
+                              target="bulkJobInfo">
+        </salesforce:create-job>
+        
+        <logger level="INFO" doc:name="Job Created" doc:id="job-created-log" 
+                message="Bulk job created with ID: #[vars.bulkJobInfo.id]"/>
+                
+        <salesforce:create-batch doc:name="Create Job Batch" doc:id="create-job-batch" 
+                                config-ref="Salesforce_Config" 
+                                jobInfoBatch="#[vars.bulkJobInfo]"
+                                target="batchInfo">
+            <salesforce:objects><![CDATA[#[payload]]]></salesforce:objects>
+        </salesforce:create-batch>
+        
+        <salesforce:close-job doc:name="Close Bulk Job" doc:id="close-bulk-job" 
+                             config-ref="Salesforce_Config" 
+                             jobId="#[vars.bulkJobInfo.id]"/>
+        
+        <logger level="INFO" doc:name="Job Closed" doc:id="job-closed-log" 
+                message="Bulk job closed, waiting for completion"/>
+                
+        <!-- Wait for job completion -->
+        <until-successful maxRetries="30" millisBetweenRetries="10000" doc:name="Wait for Job Completion" doc:id="wait-completion">
+            <salesforce:job-info doc:name="Get Job Status" doc:id="get-job-status" 
+                                config-ref="Salesforce_Config" 
+                                jobId="#[vars.bulkJobInfo.id]"
+                                target="jobStatus"/>
+            <choice doc:name="Check Job State" doc:id="check-job-state">
+                <when expression="#[vars.jobStatus.state == 'Closed' or vars.jobStatus.state == 'Failed']">
+                    <logger level="INFO" doc:name="Job Finished" doc:id="job-finished-log" 
+                            message="Job finished with state: #[vars.jobStatus.state]"/>
+                </when>
+                <otherwise>
+                    <raise-error doc:name="Job Still Running" doc:id="job-running-error" type="CUSTOM:JOB_RUNNING"/>
+                </otherwise>
+            </choice>
+        </until-successful>
+    </sub-flow>
+
+    <!-- Sub-flow: Process Bulk Results -->
+    <sub-flow name="process-bulk-results-flow" doc:id="process-bulk-results-subflow">
+        <salesforce:batch-result doc:name="Get Batch Results" doc:id="get-batch-results" 
+                                config-ref="Salesforce_Config" 
+                                batchInfo="#[vars.batchInfo]"
+                                target="batchResults"/>
+        
+        <ee:transform doc:name="Process Results and Calculate Statistics" doc:id="calculate-stats">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="successfulRecords"><![CDATA[%dw 2.0
+output application/java
+---
+vars.batchResults filter ($.success == true)]]></ee:set-variable>
+                <ee:set-variable variableName="failedRecords"><![CDATA[%dw 2.0
+output application/java
+---
+vars.batchResults filter ($.success == false)]]></ee:set-variable>
+                <ee:set-variable variableName="successCount"><![CDATA[%dw 2.0
+output application/java
+---
+sizeOf(vars.batchResults filter ($.success == true))]]></ee:set-variable>
+                <ee:set-variable variableName="failureCount"><![CDATA[%dw 2.0
+output application/java
+---
+sizeOf(vars.batchResults filter ($.success == false))]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        
+        <logger level="INFO" doc:name="Print Bulk Statistics" doc:id="bulk-stats-log" 
+                message="BULK OPERATION RESULTS: Bulk ID: #[vars.bulkJobInfo.id], Batch ID: #[vars.batchInfo.id], Total Processed: #[vars.totalRecords], Successful: #[vars.successCount], Failed: #[vars.failureCount]"/>
+    </sub-flow>
+
+    <!-- Sub-flow: Save to Local Files (Google Drive Upload - To be configured later) -->
+    <sub-flow name="upload-to-google-drive-flow" doc:id="upload-to-google-drive-subflow">
+        <logger level="INFO" doc:name="Starting File Save Process" doc:id="file-save-start-log" 
+                message="Starting local file save process (Google Drive integration to be configured)"/>
+        
+        <choice doc:name="Save Success Records" doc:id="save-success-choice">
+            <when expression="#[vars.successCount > 0]">
+                <ee:transform doc:name="Convert Success Records to CSV" doc:id="success-to-csv">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/csv header=true
+---
+vars.successfulRecords]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                
+                <file:write doc:name="Save Success CSV" doc:id="save-success-csv" 
+                           config-ref="File_Config" 
+                           path="src/main/resources/output/success/contacts_successful_$(now() as String {format: 'yyyyMMdd_HHmmss'}).csv"
+                           createParentDirectories="true"/>
+                
+                <logger level="INFO" doc:name="Success CSV Saved" doc:id="success-csv-log" 
+                        message="Successfully saved #[vars.successCount] successful records to local file"/>
+            </when>
+            <otherwise>
+                <logger level="INFO" doc:name="No Success Records" doc:id="no-success-log" 
+                        message="No successful records to save"/>
+            </otherwise>
+        </choice>
+        
+        <choice doc:name="Save Failed Records" doc:id="save-failed-choice">
+            <when expression="#[vars.failureCount > 0]">
+                <ee:transform doc:name="Convert Failed Records to CSV" doc:id="failed-to-csv">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/csv header=true
+---
+vars.failedRecords]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                
+                <file:write doc:name="Save Failed CSV" doc:id="save-failed-csv" 
+                           config-ref="File_Config" 
+                           path="src/main/resources/output/failed/contacts_failed_$(now() as String {format: 'yyyyMMdd_HHmmss'}).csv"
+                           createParentDirectories="true"/>
+                
+                <logger level="INFO" doc:name="Failed CSV Saved" doc:id="failed-csv-log" 
+                        message="Successfully saved #[vars.failureCount] failed records to local file"/>
+            </when>
+            <otherwise>
+                <logger level="INFO" doc:name="No Failed Records" doc:id="no-failed-log" 
+                        message="No failed records to save"/>
+            </otherwise>
+        </choice>
+        
+        <logger level="INFO" doc:name="File Save Complete" doc:id="file-save-complete-log" 
+                message="Local file save process completed - Configure Google Drive credentials to enable upload"/>
+    </sub-flow>
+
+</mule>

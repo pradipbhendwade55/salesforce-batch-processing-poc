@@ -1,0 +1,11 @@
+FirstName,LastName,Email,Phone,Department
+John,Doe,john.doe@example.com,555-1234,Sales
+Jane,Smith,jane.smith@example.com,555-5678,Marketing
+Bob,Johnson,bob.johnson@example.com,555-9012,Engineering
+Alice,Brown,alice.brown@example.com,555-3456,HR
+Charlie,Wilson,charlie.wilson@example.com,555-7890,Finance
+David,Davis,david.davis@example.com,555-2345,IT
+Emma,Garcia,emma.garcia@example.com,555-6789,Operations
+Frank,Miller,frank.miller@example.com,555-0123,Sales
+Grace,Anderson,grace.anderson@example.com,555-4567,Marketing
+Henry,Taylor,henry.taylor@example.com,555-8901,Engineering
